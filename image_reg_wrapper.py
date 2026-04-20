@@ -128,13 +128,41 @@ def _load(path):
         raise FileNotFoundError(f"could not read: {path}")
     return img
 
+# def _upsample_ref(ref, target):
+#     th, tw = target.shape[:2]
+#     rh, rw = ref.shape[:2]
+#     if rh == th and rw == tw:
+#         return ref.copy()
+#     interp = cv2.INTER_CUBIC if (tw >= rw or th >= rh) else cv2.INTER_AREA
+#     return cv2.resize(ref, (tw, th), interpolation=interp)
+
 def _upsample_ref(ref, target):
     th, tw = target.shape[:2]
     rh, rw = ref.shape[:2]
+
     if rh == th and rw == tw:
         return ref.copy()
-    interp = cv2.INTER_CUBIC if (tw >= rw or th >= rh) else cv2.INTER_AREA
-    return cv2.resize(ref, (tw, th), interpolation=interp)
+
+    # Scale to fit entirely inside target while preserving aspect ratio
+    scale = min(tw / rw, th / rh)
+    new_w = max(1, int(round(rw * scale)))
+    new_h = max(1, int(round(rh * scale)))
+
+    interp = cv2.INTER_CUBIC if scale >= 1.0 else cv2.INTER_AREA
+    resized = cv2.resize(ref, (new_w, new_h), interpolation=interp)
+
+    # Center pad to exactly target size
+    pad_left = (tw - new_w) // 2
+    pad_right = tw - new_w - pad_left
+    pad_top = (th - new_h) // 2
+    pad_bottom = th - new_h - pad_top
+
+    return cv2.copyMakeBorder(
+        resized,
+        pad_top, pad_bottom, pad_left, pad_right,
+        borderType=cv2.BORDER_CONSTANT,
+        value=(0, 0, 0)
+    )
 
 def _ssim(img1, img2):
     g1 = cv2.cvtColor(img1, cv2.COLOR_BGR2GRAY).astype(np.float64)
@@ -163,7 +191,8 @@ def _checkerboard(img1, img2, tile=64):
 
 def _draw_matches(img1, img2, kp1, kp2, good, mask):
     inliers = [good[i] for i in range(len(good)) if mask[i]]
-    return cv2.drawMatches(img1, kp1, img2, kp2, inliers[:50], None,
+    # return cv2.drawMatches(img1, kp1, img2, kp2, inliers[:50], None,
+    return cv2.drawMatches(img1, kp1, img2, kp2, inliers[:500], None,
                            matchColor=(0,255,0),
                            flags=cv2.DrawMatchesFlags_NOT_DRAW_SINGLE_POINTS)
 
@@ -186,19 +215,24 @@ def register_sift(ref, target):
     kp1, d1    = sift.detectAndCompute(g_ref, None)
     kp2, d2    = sift.detectAndCompute(g_tgt, None)
     print(f"  SIFT keypoints: ref={len(kp1)}, target={len(kp2)}")
+    print(f'Time after sift: {time.time()-t0:.2f}s')
 
     raw  = cv2.BFMatcher(cv2.NORM_L2).knnMatch(d1, d2, k=2)
     good = [m for m,n in raw if m.distance < 0.75*n.distance]
     print(f"  good matches: {len(good)}")
     if len(good) < 4: raise RuntimeError("SIFT: not enough matches")
+    print(f'Time after matching: {time.time()-t0:.2f}s')
 
     pts_ref = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1,1,2)
     pts_tgt = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1,1,2)
+    print(f'Time until ransac: {time.time()-t0:.2f}s')
     H, mask = _ransac(pts_ref, pts_tgt)
     print(f"  RANSAC inliers: {int(mask.sum())}/{len(good)}")
 
     h, w   = ref_up.shape[:2]
+    print(f'Time until warping: {time.time()-t0:.2f}s')
     warped = cv2.warpPerspective(target, H, (w,h), flags=cv2.INTER_CUBIC)
+    print(f'Time after warping: {time.time()-t0:.2f}s')
 
     return RegistrationResult(
         warped=warped, ref_up=ref_up, H=H, method="SIFT",
@@ -247,6 +281,8 @@ def register_orb(ref, target, fast=False):
         H[2,0] *= SCALE; H[2,1] *= SCALE
 
     h, w   = ref_up.shape[:2]
+    
+    print(f"  warping...")
     warped = cv2.warpPerspective(target, H, (w,h), flags=cv2.INTER_CUBIC)
 
     return RegistrationResult(
@@ -332,8 +368,8 @@ def register_lightglue(ref, target):
         g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         return torch.from_numpy(g).float().div(255).unsqueeze(0).unsqueeze(0).to(device)
 
-    extractor = SuperPoint(max_num_keypoints=2048).eval().to(device)
-    matcher   = LightGlue(features="superpoint").eval().to(device)
+    extractor = SuperPoint(max_num_keypoints=4096).eval().to(device)
+    matcher   = LightGlue(features="superpoint", depth_confidence=-1, width_confidence=-1).eval().to(device)
 
     with torch.no_grad():
         f0  = extractor.extract(to_tensor(ref_up))
@@ -350,16 +386,19 @@ def register_lightglue(ref, target):
 
     pts_ref = kpts0[matches[:,0]].reshape(-1,1,2).astype(np.float32)
     pts_tgt = kpts1[matches[:,1]].reshape(-1,1,2).astype(np.float32)
+    print(f'Time until ransac: {time.time()-t0:.2f}s')
     H, mask = _ransac(pts_ref, pts_tgt)
     n_inliers = int(mask.sum()) if mask is not None else 0
     print(f"  RANSAC inliers: {n_inliers}/{len(matches)}")
 
     h, w   = ref_up.shape[:2]
     warped = cv2.warpPerspective(target, H, (w,h), flags=cv2.INTER_CUBIC)
+    
+    print(f'Time after warping: {time.time()-t0:.2f}s')
 
     vis = np.hstack([ref_up.copy(), target.copy()])
     off = ref_up.shape[1]
-    for i in np.where(mask.ravel())[0][:60]:
+    for i in np.where(mask.ravel())[0][:5000]:
         p0 = tuple(np.int32(kpts0[matches[i,0]]))
         p1 = tuple(np.int32(kpts1[matches[i,1]]) + np.array([off,0]))
         cv2.line(vis, p0, p1, (0,255,0), 1)
@@ -377,7 +416,7 @@ def register_lightglue(ref, target):
 # main API functions
 # -------------------------------------------------------
 
-def register(ref_path, target_path, method="sift", fast=False):
+def register(ref_path, target_path, method="sift", fast=False, downscale_factor=None):
     """
     Register (align) target image to reference image.
 
@@ -392,7 +431,12 @@ def register(ref_path, target_path, method="sift", fast=False):
     """
     ref    = _load(ref_path)
     target = _load(target_path)
-
+    
+    # TODO: Implement downscaling option for faster processing
+    # # Reduce target resolution by 2 times
+    # if downscale_factor:
+    #     target = cv2.resize(ref, None, fx=downscale_factor, fy=downscale_factor)
+        
     print(f"\n[{method.upper()}]")
     print(f"  ref:    {ref.shape[1]}x{ref.shape[0]}")
     print(f"  target: {target.shape[1]}x{target.shape[0]}")
